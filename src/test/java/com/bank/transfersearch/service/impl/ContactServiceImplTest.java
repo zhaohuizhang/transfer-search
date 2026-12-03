@@ -7,6 +7,8 @@ import com.bank.transfersearch.dto.RecommendSource;
 import com.bank.transfersearch.dto.SearchResponseDTO;
 import com.bank.transfersearch.entity.Contact;
 import com.bank.transfersearch.entity.ContactDocument;
+import com.bank.transfersearch.exception.ContactNotFoundException;
+import com.bank.transfersearch.exception.InvalidContactException;
 import com.bank.transfersearch.kafka.ContactProducer;
 import com.bank.transfersearch.mapper.ContactMapper;
 import com.bank.transfersearch.repository.ContactRepository;
@@ -14,11 +16,13 @@ import com.bank.transfersearch.search.ContactSearchRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.Spy;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.data.redis.core.ZSetOperations;
 
 import java.time.Duration;
@@ -60,6 +64,9 @@ public class ContactServiceImplTest {
 
     @Mock
     private ZSetOperations<String, String> zSetOperations;
+
+    @Mock
+    private ValueOperations<String, String> valueOperations;
 
     @Spy
     private RecommendProperties recommendProperties = new RecommendProperties();
@@ -390,6 +397,125 @@ public class ContactServiceImplTest {
         contactService.recordTransfer(1L, null);
 
         verifyNoInteractions(stringRedisTemplate);
+    }
+
+    // ---------------------------------------------------------------- update / delete
+
+    @Test
+    void updateContact_UpdatesFieldsAndRecomputesPinyin() {
+        Contact existing = contact(1001L, "张三", "6222021001112222");
+        existing.setContactPinyin("zhangsan");
+        existing.setContactInitial("zs");
+        LocalDateTime created = LocalDateTime.of(2026, 11, 20, 10, 0);
+        existing.setCreateTime(created);
+
+        ContactDTO request = new ContactDTO();
+        request.setUserId(1L);
+        request.setContactName("李四");
+        request.setBankName("工商银行");
+        request.setAccountNo("6222021001113333");
+        request.setPhone("13900000000");
+
+        when(contactRepository.findById(1001L)).thenReturn(Optional.of(existing));
+        when(contactRepository.save(any(Contact.class))).thenAnswer(invocation -> invocation.getArgument(0));
+
+        ContactDTO result = contactService.updateContact(1001L, request);
+
+        assertEquals("李四", result.getContactName());
+        assertEquals("lisi", result.getContactPinyin());
+        assertEquals("ls", result.getContactInitial());
+        assertEquals("工商银行", result.getBankName());
+        assertEquals("6222021001113333", result.getAccountNo());
+        assertEquals(created, result.getCreateTime());
+
+        ArgumentCaptor<ContactDocument> captor = ArgumentCaptor.forClass(ContactDocument.class);
+        verify(contactProducer).sendContactSyncEvent(captor.capture());
+        assertEquals("lisi", captor.getValue().getContactPinyin());
+        assertEquals("ls", captor.getValue().getContactInitial());
+    }
+
+    @Test
+    void updateContact_ThrowsNotFoundWhenIdMissing() {
+        when(contactRepository.findById(1001L)).thenReturn(Optional.empty());
+
+        ContactDTO request = new ContactDTO();
+        request.setUserId(1L);
+        request.setContactName("李四");
+
+        assertThrows(ContactNotFoundException.class, () -> contactService.updateContact(1001L, request));
+        verify(contactRepository, never()).save(any(Contact.class));
+        verifyNoInteractions(contactProducer);
+    }
+
+    @Test
+    void updateContact_RejectsCrossUserWithoutModifyingData() {
+        Contact existing = contact(1001L, "张三", "6222021001112222");
+        existing.setUserId(2L);
+        when(contactRepository.findById(1001L)).thenReturn(Optional.of(existing));
+
+        ContactDTO request = new ContactDTO();
+        request.setUserId(1L);
+        request.setContactName("李四");
+
+        assertThrows(ContactNotFoundException.class, () -> contactService.updateContact(1001L, request));
+        assertEquals("张三", existing.getContactName());
+        verify(contactRepository, never()).save(any(Contact.class));
+        verifyNoInteractions(contactProducer);
+    }
+
+    @Test
+    void updateContact_RejectsBodyIdMismatch() {
+        ContactDTO request = new ContactDTO();
+        request.setId(9999L);
+        request.setUserId(1L);
+        request.setContactName("李四");
+
+        assertThrows(InvalidContactException.class, () -> contactService.updateContact(1001L, request));
+        verifyNoInteractions(contactRepository, contactProducer);
+    }
+
+    @Test
+    void deleteContact_DeletesRowPublishesDeleteAndClearsRedis() {
+        Contact existing = contact(1001L, "张三", "6222021001112222");
+        when(contactRepository.findById(1001L)).thenReturn(Optional.of(existing));
+        when(stringRedisTemplate.opsForZSet()).thenReturn(zSetOperations);
+        when(stringRedisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.setIfAbsent(anyString(), anyString(), any(Duration.class))).thenReturn(true);
+
+        contactService.deleteContact(1001L, 1L);
+
+        verify(contactRepository).delete(existing);
+
+        ArgumentCaptor<ContactDocument> captor = ArgumentCaptor.forClass(ContactDocument.class);
+        verify(contactProducer).sendDeleteEvent(captor.capture());
+        assertEquals(1001L, captor.getValue().getId());
+        assertEquals(1L, captor.getValue().getUserId());
+
+        verify(zSetOperations).remove(eq("recent:contact-ids:1"), eq("1001"));
+        verify(zSetOperations).remove(eq("freq:contacts:1"), eq("1001"));
+        verify(valueOperations).setIfAbsent(eq("deleted:contact:1:1001"), eq("1"), eq(Duration.ofHours(24)));
+    }
+
+    @Test
+    void deleteContact_IsIdempotentWhenMarkerPresent() {
+        when(contactRepository.findById(1001L)).thenReturn(Optional.empty());
+        when(stringRedisTemplate.hasKey("deleted:contact:1:1001")).thenReturn(true);
+
+        assertDoesNotThrow(() -> contactService.deleteContact(1001L, 1L));
+
+        verify(contactRepository, never()).delete(any(Contact.class));
+        verifyNoInteractions(contactProducer);
+        verify(stringRedisTemplate, never()).opsForZSet();
+    }
+
+    @Test
+    void deleteContact_ThrowsNotFoundWhenNeverExisted() {
+        when(contactRepository.findById(1001L)).thenReturn(Optional.empty());
+        when(stringRedisTemplate.hasKey("deleted:contact:1:1001")).thenReturn(false);
+
+        assertThrows(ContactNotFoundException.class, () -> contactService.deleteContact(1001L, 1L));
+        verify(contactRepository, never()).delete(any(Contact.class));
+        verifyNoInteractions(contactProducer);
     }
 
     // ---------------------------------------------------------------- helpers

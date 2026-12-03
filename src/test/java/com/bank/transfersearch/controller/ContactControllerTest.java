@@ -6,6 +6,8 @@ import com.bank.transfersearch.dto.RecommendResponseDTO;
 import com.bank.transfersearch.dto.RecommendSource;
 import com.bank.transfersearch.dto.SearchResponseDTO;
 import com.bank.transfersearch.dto.TransferEventDTO;
+import com.bank.transfersearch.exception.ContactNotFoundException;
+import com.bank.transfersearch.exception.InvalidContactException;
 import com.bank.transfersearch.service.ContactService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -24,6 +26,7 @@ import java.util.Set;
 
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
@@ -171,5 +174,72 @@ public class ContactControllerTest {
                 .param("userId", "1")
                 .param("contactName", "Test User"))
                 .andExpect(status().isOk());
+    }
+
+    // ---------------------------------------------------------------- update / delete
+
+    @Test
+    void updateContact_ShouldReturnUpdatedContact() throws Exception {
+        ContactDTO updated = new ContactDTO();
+        updated.setId(1001L);
+        updated.setUserId(1L);
+        updated.setContactName("李四");
+        updated.setContactPinyin("lisi");
+        updated.setContactInitial("ls");
+        updated.setAccountNo("6222021001113333");
+
+        when(contactService.updateContact(eq(1001L), any(ContactDTO.class))).thenReturn(updated);
+
+        mockMvc.perform(put("/contacts/1001")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(updated)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.contactName").value("李四"))
+                .andExpect(jsonPath("$.contactPinyin").value("lisi"))
+                .andExpect(jsonPath("$.accountNo").value("6222021001113333"));
+
+        verify(contactService).updateContact(eq(1001L), any(ContactDTO.class));
+    }
+
+    @Test
+    void updateContact_ShouldReturn400WhenFieldsInvalid() throws Exception {
+        when(contactService.updateContact(eq(1001L), any(ContactDTO.class)))
+                .thenThrow(new InvalidContactException("contactName is required"));
+
+        mockMvc.perform(put("/contacts/1001")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(sampleContactDTO)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_ARGUMENT"))
+                .andExpect(jsonPath("$.message").value("contactName is required"));
+    }
+
+    @Test
+    void deleteContact_ShouldReturn204() throws Exception {
+        doNothing().when(contactService).deleteContact(1001L, 1L);
+
+        mockMvc.perform(delete("/contacts/1001").param("userId", "1"))
+                .andExpect(status().isNoContent())
+                .andExpect(content().string(""));
+
+        verify(contactService).deleteContact(1001L, 1L);
+    }
+
+    @Test
+    void deleteContact_ShouldReturn404WhenMissing() throws Exception {
+        doThrow(new ContactNotFoundException(1001L)).when(contactService).deleteContact(1001L, 1L);
+
+        mockMvc.perform(delete("/contacts/1001").param("userId", "1"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("CONTACT_NOT_FOUND"));
+    }
+
+    @Test
+    void deleteContact_ShouldReturn404ForCrossUser() throws Exception {
+        doThrow(new ContactNotFoundException(1001L)).when(contactService).deleteContact(1001L, 2L);
+
+        mockMvc.perform(delete("/contacts/1001").param("userId", "2"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("CONTACT_NOT_FOUND"));
     }
 }

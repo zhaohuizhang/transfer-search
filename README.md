@@ -165,6 +165,66 @@ curl http://localhost:8080/actuator/health
 
 ---
 
+### 6.2 更新联系人
+**PUT** `/contacts/{id}`（全量更新；`id`、`userId`、`createTime` 不可变）
+
+```bash
+curl -X PUT http://localhost:8080/contacts/1774300000001 \
+  -H "Content-Type: application/json" \
+  -d '{
+    "userId": 1001,
+    "contactName": "李四",
+    "bankName": "招商银行",
+    "accountNo": "6222021001113333",
+    "phone": "13900000000"
+  }'
+```
+
+```json
+{
+  "id": 1774300000001,
+  "userId": 1001,
+  "contactName": "李四",
+  "contactPinyin": "lisi",
+  "contactInitial": "ls",
+  "bankName": "招商银行",
+  "accountNo": "6222021001113333",
+  "phone": "13900000000",
+  "createTime": "2026-11-20T10:00:00"
+}
+```
+
+- 成功返回 `200`；`contactPinyin` / `contactInitial` 始终按新姓名重算，忽略请求中的拼音字段。
+- 记录不存在，或 `userId` 与记录归属不一致：`404 CONTACT_NOT_FOUND`，数据不会被修改。
+- `userId` 缺失、`contactName` 为空、`accountNo` 非 6–32 位数字、body 的 `id` 与路径不一致：`400 INVALID_ARGUMENT`。
+
+### 6.3 删除联系人
+**DELETE** `/contacts/{id}?userId={userId}`
+
+```bash
+curl -i -X DELETE "http://localhost:8080/contacts/1774300000001?userId=1001"
+```
+
+| 场景 | 状态 |
+| :--- | :--- |
+| 首次删除成功 | `204`（无响应体） |
+| 同一用户 24h 内重复删除 | `204`（幂等，不再发事件） |
+| id 不存在 / 归属不符 | `404 CONTACT_NOT_FOUND` |
+| 缺少 `userId` | `400 INVALID_ARGUMENT` |
+
+删除会同步完成：MySQL 硬删除 → 发送 `DELETE` 同步事件（ES 按 `userId` routing 删除）→ `ZREM` 两个推荐 ZSet → 写入 24h 幂等标记。
+
+### 6.4 错误响应
+失败统一返回结构化错误体，不会出现 500 白页：
+
+```json
+{ "code": "CONTACT_NOT_FOUND", "message": "Contact 1774300000001 not found" }
+```
+
+错误码：`CONTACT_NOT_FOUND`(404)、`INVALID_ARGUMENT`(400)、`SEARCH_UNAVAILABLE`(503)、`INTERNAL_ERROR`(500)。
+
+---
+
 ## 7. 首屏推荐联系人
 
 转账首页在用户**未输入任何关键词**时展示推荐联系人，走一条独立于搜索的分层链路：

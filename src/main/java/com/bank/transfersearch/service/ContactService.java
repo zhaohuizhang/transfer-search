@@ -10,6 +10,15 @@ import java.util.Set;
 public interface ContactService {
     ContactDTO addContact(ContactDTO contactDTO);
 
+    /** 全量更新；记录不存在或归属不符返回 404。 */
+    ContactDTO updateContact(Long id, ContactDTO contactDTO);
+
+    /** 删除并清理缓存/事件；重复删除幂等。 */
+    void deleteContact(Long id, Long userId);
+
+    /** 从推荐行为信号（recent/freq ZSet）中移除联系人。 */
+    void forgetContact(Long userId, Long contactId);
+
     SearchResponseDTO searchContacts(Long userId, String keyword);
 
     List<String> analyze(String text, String analyzer);
