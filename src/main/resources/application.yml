@@ -66,3 +66,6 @@ search:
     freq-ttl-days: 30
     # 收款场景下频次权重放大倍数
     collect-freq-multiplier: 1.5
+  contact:
+    # 删除成功后，重复 DELETE 仍返回 204 的幂等窗口
+    delete-idempotency-hours: 24

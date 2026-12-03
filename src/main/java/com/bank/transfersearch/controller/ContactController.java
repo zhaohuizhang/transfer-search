@@ -30,6 +30,20 @@ public class ContactController {
         return ResponseEntity.ok(savedContact);
     }
 
+    @PutMapping("/{id}")
+    @Operation(summary = "Update an existing transfer contact (full update)")
+    public ResponseEntity<ContactDTO> updateContact(@PathVariable Long id,
+                                                    @RequestBody ContactDTO contactDTO) {
+        return ResponseEntity.ok(contactService.updateContact(id, contactDTO));
+    }
+
+    @DeleteMapping("/{id}")
+    @Operation(summary = "Delete a transfer contact (idempotent, 404 when never existed)")
+    public ResponseEntity<Void> deleteContact(@PathVariable Long id, @RequestParam Long userId) {
+        contactService.deleteContact(id, userId);
+        return ResponseEntity.noContent().build();
+    }
+
     @GetMapping("/search")
     @Operation(summary = "Search contacts using Elasticsearch")
     public ResponseEntity<SearchResponseDTO> searchContacts(

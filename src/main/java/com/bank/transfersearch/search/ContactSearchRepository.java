@@ -207,4 +207,12 @@ public class ContactSearchRepository {
         public void save(ContactDocument document) {
                 elasticsearchOperations.save(document, IndexCoordinates.of("transfer_contact_index"));
         }
+
+        /**
+         * 按实体删除：{@code ContactDocument} 上有 {@code @Routing("userId")}，
+         * 用 id 删除会因缺少 routing 落到错误分片，表现为"删了但还能搜到"。
+         */
+        public void delete(ContactDocument document) {
+                elasticsearchOperations.delete(document, IndexCoordinates.of("transfer_contact_index"));
+        }
 }

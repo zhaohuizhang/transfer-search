@@ -8,6 +8,8 @@ import com.bank.transfersearch.dto.RecommendSource;
 import com.bank.transfersearch.dto.SearchResponseDTO;
 import com.bank.transfersearch.entity.Contact;
 import com.bank.transfersearch.entity.ContactDocument;
+import com.bank.transfersearch.exception.ContactNotFoundException;
+import com.bank.transfersearch.exception.InvalidContactException;
 import com.bank.transfersearch.kafka.ContactProducer;
 import com.bank.transfersearch.mapper.ContactMapper;
 import com.bank.transfersearch.repository.ContactRepository;
@@ -17,6 +19,7 @@ import com.bank.transfersearch.util.PinyinUtil;
 import com.bank.transfersearch.util.RecommendScorer;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ZSetOperations;
 import org.springframework.stereotype.Service;
@@ -35,6 +38,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
@@ -53,7 +58,19 @@ public class ContactServiceImpl implements ContactService {
     /** 近 30 天转账频次 ZSet：member = contactId，score = 次数。 */
     private static final String FREQ_CONTACTS_KEY_PREFIX = "freq:contacts:";
 
+    /**
+     * 删除幂等标记：DELETE 成功后写入，重复删除据此返回 204 而不是 404。
+     * 这是幂等记录，不是软删除/审计数据。
+     */
+    private static final String DELETED_CONTACT_KEY_PREFIX = "deleted:contact:";
+
     private static final int DEFAULT_RECOMMEND_LIMIT = 8;
+
+    private static final long DEFAULT_DELETE_IDEMPOTENCY_HOURS = 24;
+
+    /** 同一记录删除成功后，重复删除的幂等窗口。 */
+    @Value("${search.contact.delete-idempotency-hours:24}")
+    private long deleteIdempotencyHours = DEFAULT_DELETE_IDEMPOTENCY_HOURS;
 
     private final ContactRepository contactRepository;
     private final ContactSearchRepository contactSearchRepository;
@@ -65,6 +82,14 @@ public class ContactServiceImpl implements ContactService {
     @Override
     @Transactional
     public ContactDTO addContact(ContactDTO contactDTO) {
+        if (contactDTO == null) {
+            throw new InvalidContactException("request body is required");
+        }
+        if (contactDTO.getUserId() == null) {
+            throw new InvalidContactException("userId is required");
+        }
+        validateContactFields(contactDTO);
+
         log.info("Adding new contact for user: {}", contactDTO.getUserId());
 
         // Ensure ID and create time are generated
@@ -104,6 +129,101 @@ public class ContactServiceImpl implements ContactService {
         contactProducer.sendContactSyncEvent(document);
 
         return contactMapper.toDTO(savedContact);
+    }
+
+    /**
+     * 全量更新。id / userId / createTime 不可变；姓名变更时无条件重算拼音与首字母。
+     * 记录不存在或不属于该 userId 时统一抛 404，避免跨租户探测。
+     */
+    @Override
+    @Transactional
+    public ContactDTO updateContact(Long id, ContactDTO contactDTO) {
+        if (id == null) {
+            throw new InvalidContactException("contact id is required");
+        }
+        if (contactDTO == null) {
+            throw new InvalidContactException("request body is required");
+        }
+        if (contactDTO.getUserId() == null) {
+            throw new InvalidContactException("userId is required");
+        }
+        if (contactDTO.getId() != null && !contactDTO.getId().equals(id)) {
+            throw new InvalidContactException("id in body does not match path id");
+        }
+        validateContactFields(contactDTO);
+
+        Contact contact = contactRepository.findById(id)
+                .orElseThrow(() -> new ContactNotFoundException(id));
+        if (!Objects.equals(contact.getUserId(), contactDTO.getUserId())) {
+            log.warn("Reject cross-user update: contact {} belongs to user {}, request user {}",
+                    id, contact.getUserId(), contactDTO.getUserId());
+            throw new ContactNotFoundException(id);
+        }
+
+        contact.setContactName(contactDTO.getContactName());
+        contact.setBankName(contactDTO.getBankName());
+        contact.setAccountNo(contactDTO.getAccountNo());
+        contact.setPhone(contactDTO.getPhone());
+        contact.setContactPinyin(PinyinUtil.getPinyin(contactDTO.getContactName()));
+        contact.setContactInitial(PinyinUtil.getInitial(contactDTO.getContactName()));
+
+        Contact savedContact = contactRepository.save(contact);
+        contactProducer.sendContactSyncEvent(contactMapper.toDocument(savedContact));
+        log.info("Updated contact {} for user {}", id, contact.getUserId());
+        return contactMapper.toDTO(savedContact);
+    }
+
+    /**
+     * 删除联系人：MySQL 硬删除 → 发 DELETE 事件 → 清理 Redis 行为信号 → 写幂等标记。
+     * 重复删除命中标记时按成功处理（204），从未存在的 id 抛 404。
+     */
+    @Override
+    @Transactional
+    public void deleteContact(Long id, Long userId) {
+        if (id == null) {
+            throw new InvalidContactException("contact id is required");
+        }
+        if (userId == null) {
+            throw new InvalidContactException("userId is required");
+        }
+
+        Optional<Contact> existing = contactRepository.findById(id);
+        if (existing.isEmpty()) {
+            if (isDeletedMarkerPresent(userId, id)) {
+                log.info("Contact {} of user {} already deleted, ignore repeated delete", id, userId);
+                return;
+            }
+            throw new ContactNotFoundException(id);
+        }
+
+        Contact contact = existing.get();
+        if (!Objects.equals(contact.getUserId(), userId)) {
+            log.warn("Reject cross-user delete: contact {} belongs to user {}, request user {}",
+                    id, contact.getUserId(), userId);
+            throw new ContactNotFoundException(id);
+        }
+
+        contactRepository.delete(contact);
+        contactProducer.sendDeleteEvent(contactMapper.toDocument(contact));
+        forgetContact(userId, id);
+        markDeleted(userId, id);
+        log.info("Deleted contact {} for user {}", id, userId);
+    }
+
+    /** 写时清理：把联系人从推荐行为信号中移除，Redis 故障不影响主流程。 */
+    @Override
+    public void forgetContact(Long userId, Long contactId) {
+        if (userId == null || contactId == null) {
+            return;
+        }
+        try {
+            String member = String.valueOf(contactId);
+            ZSetOperations<String, String> zSet = stringRedisTemplate.opsForZSet();
+            zSet.remove(recentKey(userId), member);
+            zSet.remove(freqKey(userId), member);
+        } catch (RuntimeException e) {
+            log.warn("Failed to forget contact {} for user {}: {}", contactId, userId, e.getMessage());
+        }
     }
 
     @Override
@@ -347,15 +467,43 @@ public class ContactServiceImpl implements ContactService {
     }
 
     private void removeStaleBehavior(Long userId, List<Long> staleIds) {
-        try {
-            String[] members = staleIds.stream().map(String::valueOf).toArray(String[]::new);
-            ZSetOperations<String, String> zSet = stringRedisTemplate.opsForZSet();
-            zSet.remove(recentKey(userId), (Object[]) members);
-            zSet.remove(freqKey(userId), (Object[]) members);
-        } catch (RuntimeException e) {
-            log.warn("Failed to clean stale recommended contacts for user {}: {}", userId, staleIds, e);
-        }
+        // 读时兜底保留：写时已清理，这里只处理跨版本/事件丢失等异常残留。
+        staleIds.forEach(id -> forgetContact(userId, id));
         log.warn("Dropped {} stale recommended contact(s) for user {}: {}", staleIds.size(), userId, staleIds);
+    }
+
+    private void validateContactFields(ContactDTO contactDTO) {
+        String contactName = contactDTO.getContactName();
+        if (contactName == null || contactName.isBlank()) {
+            throw new InvalidContactException("contactName is required");
+        }
+        String accountNo = contactDTO.getAccountNo();
+        if (accountNo != null && !accountNo.isBlank() && !accountNo.matches("\\d{6,32}")) {
+            throw new InvalidContactException("accountNo must be 6-32 digits");
+        }
+        String phone = contactDTO.getPhone();
+        if (phone != null && !phone.isBlank() && !phone.matches("\\+?[0-9\\- ]{6,20}")) {
+            throw new InvalidContactException("phone must be 6-20 digits, optionally with +, - or spaces");
+        }
+    }
+
+    private boolean isDeletedMarkerPresent(Long userId, Long contactId) {
+        try {
+            return Boolean.TRUE.equals(stringRedisTemplate.hasKey(deletedContactKey(userId, contactId)));
+        } catch (RuntimeException e) {
+            log.warn("Failed to read delete marker for contact {} of user {}: {}", contactId, userId, e.getMessage());
+            return false;
+        }
+    }
+
+    private void markDeleted(Long userId, Long contactId) {
+        long ttlHours = deleteIdempotencyHours > 0 ? deleteIdempotencyHours : DEFAULT_DELETE_IDEMPOTENCY_HOURS;
+        try {
+            stringRedisTemplate.opsForValue()
+                    .setIfAbsent(deletedContactKey(userId, contactId), "1", Duration.ofHours(ttlHours));
+        } catch (RuntimeException e) {
+            log.warn("Failed to write delete marker for contact {} of user {}: {}", contactId, userId, e.getMessage());
+        }
     }
 
     private void trimAndExpire(String key, int ttlDays) {
@@ -383,5 +531,9 @@ public class ContactServiceImpl implements ContactService {
 
     private static String freqKey(Long userId) {
         return FREQ_CONTACTS_KEY_PREFIX + userId;
+    }
+
+    private static String deletedContactKey(Long userId, Long contactId) {
+        return DELETED_CONTACT_KEY_PREFIX + userId + ":" + contactId;
     }
 }
