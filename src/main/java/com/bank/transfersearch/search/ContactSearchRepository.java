@@ -39,7 +39,7 @@ public class ContactSearchRepository {
         private final ElasticsearchClient elasticsearchClient;
         private final ContactMapper contactMapper;
 
-        public SearchResponseDTO searchContacts(Long userId, String keyword, Set<String> recentContactNames) {
+        public SearchResponseDTO searchContacts(Long userId, String keyword, Set<Long> recentContactIds) {
                 String safeKeyword = keyword == null ? "" : keyword;
                 String pinyinPart = safeKeyword.replaceAll("[\\u4e00-\\u9fa5]", "").toLowerCase();
                 String chinesePart = safeKeyword.replaceAll("[a-zA-Z]", "");
@@ -89,15 +89,17 @@ public class ContactSearchRepository {
                                 .filter(q -> q.match(m -> m.field("bankName").query(safeKeyword)))
                                 .weight(1.0)));
 
-                // Add boost for recent contacts
-                if (recentContactNames != null && !recentContactNames.isEmpty()) {
-                        for (String recentName : recentContactNames) {
-                                functionScores.add(FunctionScore.of(f -> f
-                                                .filter(q -> q.term(
-                                                                t -> t.field("contactName.keyword").value(recentName)))
-                                                .weight(10.0) // High boost for recent contacts
-                                ));
-                        }
+                // Add boost for recent contacts.
+                // Matches the document _id (== contact id) directly via the `ids` query, so the
+                // boost does not depend on the `id` field being indexed in the mapping.
+                if (recentContactIds != null && !recentContactIds.isEmpty()) {
+                        List<String> idValues = recentContactIds.stream()
+                                        .map(String::valueOf)
+                                        .collect(Collectors.toList());
+                        functionScores.add(FunctionScore.of(f -> f
+                                        .filter(q -> q.ids(i -> i.values(idValues)))
+                                        .weight(10.0) // High boost for recent contacts
+                        ));
                 }
 
                 FunctionScoreQuery functionScoreQuery = FunctionScoreQuery.of(f -> f

@@ -50,3 +50,19 @@ spring:
 logging:
   level:
     com.bank.transfersearch: DEBUG
+
+# 首屏推荐联系人（GET /contacts/recommend）参数
+search:
+  recommend:
+    # score = recent-weight * exp(-Δdays / tau-days) + freq-weight * log(1 + 近30天次数)
+    recent-weight: 1.0
+    freq-weight: 0.35
+    tau-days: 7.0
+    # 单次返回上限与每用户 Redis 保留条数
+    max-limit: 20
+    keep-per-user: 50
+    # Redis key 生命周期
+    recent-ttl-days: 90
+    freq-ttl-days: 30
+    # 收款场景下频次权重放大倍数
+    collect-freq-multiplier: 1.5

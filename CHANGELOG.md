@@ -2,6 +2,36 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.0] - 2026-12-03
+
+### Added
+- **Transfer Home Screen Recommendations**:
+  - New `GET /contacts/recommend?userId=&limit=&scene=` returning the most likely transfer
+    contacts for a user without any keyword.
+  - Three-stage degradation: Redis behavior signals → MySQL newly-added contacts → empty result.
+    Redis outages degrade silently instead of failing the home screen.
+  - Scoring `recent-weight * exp(-Δdays/tau-days) + freq-weight * log(1 + 30d count)`,
+    tunable via `search.recommend.*` in `application.yml`.
+  - `source` (BEHAVIOR / MIXED / FALLBACK / EMPTY) and per-item `recommendReason`
+    for UI labels and degradation metrics.
+  - `POST /contacts/transfer-event` as the behavior-signal write path.
+  - New `freq:contacts:{userId}` ZSet tracking 30-day transfer frequency.
+
+### Changed
+- **BREAKING**: `recent:contacts:{userId}` was name-based and is replaced by
+  `recent:contact-ids:{userId}` with `contactId` members, so duplicate names no longer
+  collide and details can be resolved. `GET /contacts/recent` now returns contact ids.
+- Recent-contact boosting in Elasticsearch now uses a single `ids` query on the document
+  `_id` instead of N term filters on the non-existent `contactName.keyword` sub-field.
+- Contact responses from the recommender expose only a masked account number
+  (`****` + last 4 digits).
+- `addRecentContact(userId, contactName)` now resolves the name to a `contactId`
+  before recording the event.
+
+### Fixed
+- `UnfinishedStubbing`-prone test setup replaced by pre-built `TypedTuple` fixtures.
+- Redis recent-contact keys now have TTLs and are trimmed to 50 entries per user.
+
 ## [1.1.0] - 2026-03-24
 
 ### Added

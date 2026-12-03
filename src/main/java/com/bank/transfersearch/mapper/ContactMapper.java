@@ -1,9 +1,12 @@
 package com.bank.transfersearch.mapper;
 
 import com.bank.transfersearch.dto.ContactDTO;
+import com.bank.transfersearch.dto.RecommendContactDTO;
 import com.bank.transfersearch.entity.Contact;
 import com.bank.transfersearch.entity.ContactDocument;
+import com.bank.transfersearch.util.MaskUtil;
 import org.springframework.stereotype.Component;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -41,6 +44,27 @@ public class ContactMapper {
         dto.setPhone(document.getPhone());
         dto.setCreateTime(document.getCreateTime());
         dto.setHighlightName(document.getHighlightName());
+        return dto;
+    }
+
+    public RecommendContactDTO toRecommendDTO(Contact contact, String recommendReason,
+                                              Double score, LocalDateTime lastTransferTime) {
+        if (contact == null) {
+            return null;
+        }
+        RecommendContactDTO dto = new RecommendContactDTO();
+        dto.setId(contact.getId());
+        dto.setUserId(contact.getUserId());
+        dto.setContactName(contact.getContactName());
+        dto.setContactPinyin(contact.getContactPinyin());
+        dto.setContactInitial(contact.getContactInitial());
+        dto.setBankName(contact.getBankName());
+        dto.setPhone(contact.getPhone());
+        dto.setCreateTime(contact.getCreateTime());
+        dto.setMaskedAccountNo(MaskUtil.maskAccountNo(contact.getAccountNo()));
+        dto.setRecommendReason(recommendReason);
+        dto.setScore(score);
+        dto.setLastTransferTime(lastTransferTime);
         return dto;
     }
 

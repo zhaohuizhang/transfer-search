@@ -2,7 +2,9 @@ package com.bank.transfersearch.controller;
 
 import com.bank.transfersearch.dto.AnalyzeResponseDTO;
 import com.bank.transfersearch.dto.ContactDTO;
+import com.bank.transfersearch.dto.RecommendResponseDTO;
 import com.bank.transfersearch.dto.SearchResponseDTO;
+import com.bank.transfersearch.dto.TransferEventDTO;
 import com.bank.transfersearch.service.ContactService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -38,6 +40,23 @@ public class ContactController {
         return ResponseEntity.ok(response);
     }
 
+    @GetMapping("/recommend")
+    @Operation(summary = "Recommend contacts for the transfer home screen (no keyword required)")
+    public ResponseEntity<RecommendResponseDTO> recommendContacts(
+            @RequestParam Long userId,
+            @RequestParam(defaultValue = "8") int limit,
+            @RequestParam(defaultValue = "default") String scene) {
+
+        return ResponseEntity.ok(contactService.recommendContacts(userId, limit, scene));
+    }
+
+    @PostMapping("/transfer-event")
+    @Operation(summary = "Record a successful transfer (internal caller only, feeds the recommender)")
+    public ResponseEntity<Void> recordTransfer(@RequestBody TransferEventDTO event) {
+        contactService.recordTransfer(event.getUserId(), event.getContactId());
+        return ResponseEntity.ok().build();
+    }
+
     @GetMapping("/analyze")
     @Operation(summary = "Simulate Elasticsearch analyzer")
     public ResponseEntity<AnalyzeResponseDTO> analyze(
@@ -57,9 +76,9 @@ public class ContactController {
     }
 
     @GetMapping("/recent")
-    @Operation(summary = "Get recent contacts for a user")
-    public ResponseEntity<Set<String>> getRecentContacts(@RequestParam Long userId) {
-        Set<String> recentContacts = contactService.getRecentContacts(userId);
+    @Operation(summary = "Get recent contact ids for a user")
+    public ResponseEntity<Set<Long>> getRecentContacts(@RequestParam Long userId) {
+        Set<Long> recentContacts = contactService.getRecentContacts(userId);
         return ResponseEntity.ok(recentContacts);
     }
 

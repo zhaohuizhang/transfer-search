@@ -94,11 +94,14 @@ graph TD
 | `contactSuggest`| completion | 实现 Suggestion 联想功能 |
 
 ### 3.3 缓存设计 (Redis)
--   **Key Pattern**: `recent:contacts:{userId}`
--   **Data Type**: `ZSet` (Sorted Set)
-    -   **Member**: 联系人姓名 (`contactName`)
-    -   **Score**: 交易时间戳 (`timestamp`)
--   **TTL**: 视业务需求而定，通常保留最近 10-20 条记录。
+-   **最近联系人**: `recent:contact-ids:{userId}`，`ZSet`
+    -   **Member**: 联系人 ID (`contactId`) —— v1 存的是姓名，重名会互相覆盖且无法回填详情，已废弃
+    -   **Score**: 最后一次转账时间戳 (`timestamp`, 毫秒)
+-   **转账频次**: `freq:contacts:{userId}`，`ZSet`
+    -   **Member**: 联系人 ID (`contactId`)
+    -   **Score**: 近 30 天转账次数
+-   **容量与生命周期**: 每个 key 只保留分数最高的 50 条（`ZREMRANGEBYRANK`），
+    `recent` TTL 90 天、`freq` TTL 30 天，避免空转用户无限占用内存。
 
 ---
 
@@ -162,11 +165,68 @@ curl http://localhost:8080/actuator/health
 
 ---
 
-## 7. 目录结构
-- `controller`: API 层，包括常规搜索与语音语义搜索。
+## 7. 首屏推荐联系人
+
+转账首页在用户**未输入任何关键词**时展示推荐联系人，走一条独立于搜索的分层链路：
+Redis 行为信号排序 → 不足部分用 MySQL 最近新增补齐 → 完全无信号时纯 MySQL 兜底。
+Redis 不可用时静默降级，接口不会返回 500。
+
+### 7.1 数据来源
+| 来源 | Key / 表 | 说明 |
+| :--- | :--- | :--- |
+| 最近转账 | `recent:contact-ids:{userId}` | score = 最后一次转账时间戳 |
+| 转账频次 | `freq:contacts:{userId}` | score = 近 30 天转账次数 |
+| 兜底 | `transfer_contact` | 按 `createTime` 倒序取最近新增 |
+
+### 7.2 打分公式
+```
+score = recent-weight * exp(-Δdays / tau-days) + freq-weight * log(1 + 近30天次数)
+```
+默认 `recent-weight=1.0`、`freq-weight=0.35`、`tau-days=7`，可在
+`application.yml` 的 `search.recommend.*` 下调整。
+
+### 7.3 接口
+**GET** `/contacts/recommend?userId=1001&limit=8&scene=transfer`
+
+```json
+{
+  "items": [
+    {
+      "id": 1774300000001,
+      "contactName": "张三",
+      "bankName": "招商银行",
+      "maskedAccountNo": "****2222",
+      "recommendReason": "最近转账",
+      "lastTransferTime": "2026-12-01T09:12:33",
+      "score": 0.93
+    }
+  ],
+  "source": "BEHAVIOR",
+  "took": 12
+}
+```
+
+- `source` 取值：`BEHAVIOR`（全部来自行为信号）、`MIXED`（行为 + 兜底）、
+  `FALLBACK`（新用户/Redis 不可用）、`EMPTY`（无联系人），用于埋点观测降级比例。
+- 卡号只返回掩码（`****` + 后四位），完整卡号不会出现在任何搜索/推荐响应中。
+
+### 7.4 行为信号写入
+转账服务成功后调用内部接口：
+```bash
+curl -X POST http://localhost:8080/contacts/transfer-event \
+  -H "Content-Type: application/json" \
+  -d '{"userId": 1001, "contactId": 1774300000001}'
+```
+该接口只应由内网调用；后续可平滑替换为 Kafka `transfer-success` 消费者。
+
+---
+
+## 8. 目录结构
+- `controller`: API 层，包括常规搜索、语音语义搜索与首屏推荐。
 - `service`: 核心业务逻辑，协调 MySQL 与 Redis。
 - `search`: Elasticsearch 复合查询构建器 (DSL generator)。
+- `config`: `RecommendProperties` 等可调参数绑定。
 - `kafka`: 消息生产者与消费者封装，处理索引同步。
 - `entity/dto`: 领域模型与传输对象。
-- `util`: 包含 `PinyinUtil` 等辅助工具。
+- `util`: 包含 `PinyinUtil`、`RecommendScorer`（推荐打分）与 `MaskUtil`（卡号脱敏）等辅助工具。
 
